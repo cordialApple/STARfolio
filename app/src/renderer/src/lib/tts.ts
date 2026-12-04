@@ -13,17 +13,36 @@ function clearKeepAlive(): void {
   }
 }
 
+export const CONVERSATION_RATE = 0.9
+
+export interface SpeakOptions {
+  rate?: number
+  onStart?: () => void
+  onEnd?: () => void
+}
+
 // speechSynthesis queues; cancel any in-flight utterance before speaking so a new interviewer
 // question replaces the previous one instead of stacking. Default OS voice is fine — getVoices()
 // may be empty until 'voiceschanged', but speak() still uses the default voice before then.
-export function speak(text: string): void {
-  if (!ttsAvailable() || !text.trim()) return
+export function speak(text: string, options: SpeakOptions = {}): void {
+  const { rate = 1, onStart, onEnd } = options
+  if (!ttsAvailable() || !text.trim()) {
+    onEnd?.()
+    return
+  }
   const synth = window.speechSynthesis
   clearKeepAlive()
   synth.cancel()
   const utterance = new SpeechSynthesisUtterance(text)
-  utterance.rate = 1
+  utterance.rate = rate
   utterance.pitch = 1
+  let ended = false
+  const finish = (): void => {
+    clearKeepAlive()
+    if (ended) return
+    ended = true
+    onEnd?.()
+  }
   utterance.onstart = () => {
     clearKeepAlive()
     keepAlive = setInterval(() => {
@@ -31,9 +50,10 @@ export function speak(text: string): void {
       synth.pause()
       synth.resume()
     }, 14000)
+    onStart?.()
   }
-  utterance.onend = clearKeepAlive
-  utterance.onerror = clearKeepAlive
+  utterance.onend = finish
+  utterance.onerror = finish
   synth.speak(utterance)
 }
 
