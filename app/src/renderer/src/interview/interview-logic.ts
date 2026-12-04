@@ -2,6 +2,26 @@ import type { InterviewReport, InterviewSessionDetail } from '../lib/bank-types'
 
 export type ThemeCount = { label: string; count: number }
 
+export type Turn = { role: 'interviewer' | 'candidate'; text: string }
+
+export function newestInterviewerText(
+  turns: Turn[],
+  streaming: string | null,
+  readAloud: boolean
+): string {
+  const final = [...turns].reverse().find((t) => t.role === 'interviewer')?.text ?? ''
+  return readAloud ? final : (streaming ?? final)
+}
+
+export function isAwaitingQuestion(
+  busy: boolean,
+  streaming: string | null,
+  turns: Turn[],
+  readAloud: boolean
+): boolean {
+  return busy && turns.at(-1)?.role === 'candidate' && (readAloud || streaming === null)
+}
+
 export function wordCount(text: string): number {
   const trimmed = text.trim()
   return trimmed ? trimmed.split(/\s+/).length : 0

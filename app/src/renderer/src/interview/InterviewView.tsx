@@ -1,6 +1,6 @@
 import { SavedNativeInterviewAudit } from '../demo/NativeInterviewAudit'
 import { MoshiDemoView } from '../demo/MoshiDemoView'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Send,
   Sparkles,
@@ -21,7 +21,8 @@ import {
   MessageSquare,
   BarChart3,
   TrendingUp,
-  CalendarDays
+  CalendarDays,
+  Volume2
 } from 'lucide-react'
 import {
   Badge,
@@ -35,6 +36,7 @@ import {
   Select,
   Skeleton,
   Textarea,
+  Toggle,
   useToast
 } from '../components'
 import type {
@@ -51,6 +53,8 @@ import { useStreamingVoice, type UseStreamingVoice } from '../voice/useStreaming
 import { splitTranscript } from '../voice/transcript'
 import type { TurnMode } from '../voice/turn-controller'
 import { cn } from '../lib/cn'
+import { CONVERSATION_RATE, speak, stopSpeaking, ttsAvailable } from '../lib/tts'
+import { usePacedText } from '../lib/paced-text'
 import { useExport } from '../lib/useExport'
 import { debriefToMarkdown, debriefFilename, reportToMarkdown } from './debrief-markdown'
 import {
@@ -60,11 +64,12 @@ import {
   formatDuration,
   starStoryToText,
   topThemes,
-  type ThemeCount
+  type ThemeCount,
+  isAwaitingQuestion,
+  newestInterviewerText,
+  type Turn
 } from './interview-logic'
 import { SAMPLE_RESUME } from './sample-resume'
-
-type Turn = { role: 'interviewer' | 'candidate'; text: string }
 
 const PHASE_LABEL: Record<InterviewPhase, string> = {
   intro: 'Warm-up',
@@ -100,6 +105,11 @@ export function InterviewView(): React.JSX.Element {
   const resumeFileRef = useRef<HTMLInputElement>(null)
   const answerRef = useRef<HTMLTextAreaElement>(null)
   const startedAt = useRef(0)
+  const [readAloud, setReadAloud] = useState(true)
+  const [speaking, setSpeaking] = useState(false)
+  const speakingRef = useRef(false)
+  const utteranceId = useRef(0)
+  const ttsOn = readAloud && ttsAvailable()
   const toast = useToast()
   const endRef = useRef<HTMLDivElement>(null)
 
@@ -142,7 +152,31 @@ export function InterviewView(): React.JSX.Element {
 
   const voiceReady = models.find((m) => m.name === voiceModel)?.downloaded ?? false
 
-  const stream = useStreamingVoice((text) => void submit(text), !busy, sessionId)
+  const haltSpeech = useCallback((): void => {
+    utteranceId.current += 1
+    speakingRef.current = false
+    setSpeaking(false)
+    stopSpeaking()
+  }, [])
+
+  useEffect(() => {
+    if (stage !== 'live') haltSpeech()
+  }, [stage, haltSpeech])
+
+  useEffect(() => haltSpeech, [haltSpeech])
+
+  const pacedText = usePacedText(
+    newestInterviewerText(turns, streaming, ttsOn),
+    ttsOn ? speaking : true
+  )
+
+  const stream = useStreamingVoice(
+    (text) => {
+      if (!speakingRef.current) void submit(text)
+    },
+    !busy && !speaking,
+    sessionId
+  )
   const {
     error: voiceError,
     clearError: clearVoiceError,
@@ -168,12 +202,27 @@ export function InterviewView(): React.JSX.Element {
     setPhase(step.phase)
     setTurns((prev) => [...prev, { role: 'interviewer', text: step.utterance }])
     if (step.report) setReport(step.report)
+    if (ttsOn) {
+      const id = ++utteranceId.current
+      const setActive = (on: boolean): void => {
+        if (id !== utteranceId.current) return
+        speakingRef.current = on
+        setSpeaking(on)
+      }
+      setActive(true)
+      speak(step.utterance, {
+        rate: CONVERSATION_RATE,
+        onStart: () => setActive(true),
+        onEnd: () => setActive(false)
+      })
+    }
   }
 
   async function start(): Promise<void> {
     const text = resumeText.trim()
     if (!text) return
     setBusy(true)
+    haltSpeech()
     const requestId = crypto.randomUUID()
     activeRequestId.current = requestId
     setStreaming(null)
@@ -204,6 +253,7 @@ export function InterviewView(): React.JSX.Element {
     const text = (override ?? answer).trim()
     if (!text || !sessionId || busy) return
     setBusy(true)
+    haltSpeech()
     const requestId = crypto.randomUUID()
     activeRequestId.current = requestId
     setStreaming(null)
@@ -243,6 +293,7 @@ export function InterviewView(): React.JSX.Element {
   }
 
   function reset(): void {
+    haltSpeech()
     setStage('setup')
     setSessionId(null)
     setTurns([])
@@ -410,7 +461,7 @@ export function InterviewView(): React.JSX.Element {
     )
   }
 
-  const awaitingQuestion = busy && streaming === null && turns.at(-1)?.role === 'candidate'
+  const awaitingQuestion = isAwaitingQuestion(busy, streaming, turns, ttsOn)
 
   return (
     <div className="mx-auto max-w-2xl space-y-4">
@@ -423,9 +474,26 @@ export function InterviewView(): React.JSX.Element {
             answered={turns.filter((t) => t.role === 'candidate').length}
           />
         </div>
-        <Button variant="ghost" onClick={reset}>
-          New interview
-        </Button>
+        <div className="flex items-center gap-3">
+          {ttsAvailable() && (
+            <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
+              <Volume2 className="size-4" />
+              Read aloud
+              <Toggle
+                hideLabel
+                label="Read interviewer questions aloud"
+                checked={readAloud}
+                onCheckedChange={(on) => {
+                  setReadAloud(on)
+                  if (!on) haltSpeech()
+                }}
+              />
+            </span>
+          )}
+          <Button variant="ghost" onClick={reset}>
+            New interview
+          </Button>
+        </div>
       </div>
 
       <PhaseSteps phase={phase} />
@@ -433,12 +501,12 @@ export function InterviewView(): React.JSX.Element {
       <div className="space-y-4">
         {turns.map((t, i) =>
           t.role === 'interviewer' ? (
-            <InterviewerBubble key={i} text={t.text} />
+            <InterviewerBubble key={i} text={i === turns.length - 1 ? pacedText : t.text} />
           ) : (
             <CandidateBubble key={i} text={t.text} />
           )
         )}
-        {streaming !== null && <InterviewerBubble text={streaming} />}
+        {streaming !== null && !ttsOn && <InterviewerBubble text={pacedText} />}
         {awaitingQuestion && <ThinkingBubble />}
         {report && <ReportCard report={report} />}
         <div ref={endRef} />
